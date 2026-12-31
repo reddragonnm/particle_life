@@ -15,8 +15,9 @@ struct Vertex {
 
 struct UniformBuffer {
     float deltaTime;
-    uint numParticles;
     float windowSize;
+    uint numParticles;
+    uint numColors;
 };
 
 constant float2 quadOffsets[6] = {
@@ -28,7 +29,11 @@ constant float2 quadOffsets[6] = {
     float2( 1.0f,  1.0f)
 };
 
-constant float circleRadius = 3.0f;
+constant float circleRadius = 2.0f;
+constant float frictionHalfLife = 0.04f;
+constant float baseRadiusDivider = 10.0f;
+constant float closeThreshFactor = 5.0f;
+constant float rMaxFactor = 10.0f;
 
 vertex Vertex vertexShader(
     uint vertexID [[vertex_id]],
@@ -69,8 +74,45 @@ kernel void computeShaderVelocity(
     constant UniformBuffer& u [[buffer(0)]], 
     device const float* attrMat [[buffer(1)]],
     device Particle* particles [[buffer(2)]] 
-) {
+) { 
+    if (id >= u.numParticles) return;
 
+    float2 acc = 0.0f;
+    Particle p = particles[id];
+
+    float closeThresh = circleRadius * closeThreshFactor;
+    float rMax = circleRadius * rMaxFactor;
+    float mp = (rMax + closeThresh) / 2.0f;
+
+    for (uint i = 0; i < u.numParticles; i++) {
+        if (i == id) continue; // skip self
+
+        Particle other = particles[i];
+
+        float2 diff = float2(other.x - p.x, other.y - p.y);
+        diff -= round(diff / u.windowSize) * u.windowSize; // toroidal wrap
+
+        float dist = length(diff) + circleRadius / baseRadiusDivider;
+        float2 direction = diff / dist;
+
+        float attraction = 0;
+        float attractionFactor = attrMat[other.colorID * u.numColors + p.colorID];
+
+        if (dist < closeThresh) {
+            attraction = (dist / closeThresh) - 1.0f;
+        } else if (dist < mp) {
+            attraction = (attractionFactor / (mp - closeThresh)) * (dist - closeThresh);
+        } else if (dist < rMax) {
+            attraction = attractionFactor - ((attractionFactor / (rMax - mp)) * (dist - mp));
+        }
+
+        acc += direction * attraction * rMax;
+    }
+
+    float frictionFactor = pow(0.5f, u.deltaTime / frictionHalfLife);
+    p.vx = p.vx * frictionFactor + acc.x * u.deltaTime;
+    p.vy = p.vy * frictionFactor + acc.y * u.deltaTime;
+    particles[id] = p;
 }
 
 kernel void computeShaderPosition(
@@ -78,5 +120,12 @@ kernel void computeShaderPosition(
     constant UniformBuffer& u [[buffer(0)]], 
     device Particle* particles [[buffer(1)]]
 ) {
+    if (id >= u.numParticles) return;
 
+    Particle p = particles[id];
+
+    p.x = fmod(p.x + p.vx * u.deltaTime + u.windowSize, u.windowSize);
+    p.y = fmod(p.y + p.vy * u.deltaTime + u.windowSize, u.windowSize);
+
+    particles[id] = p;
 }

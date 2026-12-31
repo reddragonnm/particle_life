@@ -6,7 +6,8 @@
 #include <random>
 
 constexpr int windowSize{ 1000 };
-constexpr int numParticles{ 1000 };
+constexpr int numParticles{ 30'000 };
+constexpr int computeThreads{ 256 };
 
 std::mt19937 rng{ std::random_device{}() };
 std::uniform_real_distribution<float> dist01{ 0.0f, 1.0f };
@@ -31,14 +32,16 @@ struct Particle {
 
 struct UniformBuffer {
     float deltaTime;
-    unsigned int numParticles;
     float windowSize;
+    unsigned int numParticles;
+    unsigned int numColors;
 };
 
 Uint64 lastTime{ 0 };
 UniformBuffer uniforms{
+    .windowSize = windowSize,
     .numParticles = numParticles,
-    .windowSize = windowSize
+    .numColors = numColors
 };
 
 SDL_Window* window;
@@ -64,8 +67,10 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
         particles.emplace_back(
             dist01(rng) * windowSize, // x
             dist01(rng) * windowSize, // y
-            0.f, // vx
-            0.f, // vy
+            // 0.f, // vx
+            // 0.f, // vy
+            100 * (dist01(rng) * 2 - 1.f),
+            100 * (dist01(rng) * 2 - 1.f),
             static_cast<size_t>(dist01(rng) * numColors)
         );
     }
@@ -119,7 +124,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
         .num_readwrite_storage_textures = 0,
         .num_readwrite_storage_buffers = 1, // for particles
         .num_uniform_buffers = 1, // matches Uniforms
-        .threadcount_x = 8,
+        .threadcount_x = computeThreads,
         .threadcount_y = 1,
         .threadcount_z = 1
     };
@@ -136,7 +141,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
         .num_readwrite_storage_textures = 0,
         .num_readwrite_storage_buffers = 1, // for particles
         .num_uniform_buffers = 1, // matches Uniforms
-        .threadcount_x = 8,
+        .threadcount_x = computeThreads,
         .threadcount_y = 1,
         .threadcount_z = 1
     };
@@ -269,7 +274,7 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
         SDL_BindGPUComputeStorageBuffers(computePass, 0, &attrMatBuffer, 1);
         SDL_PushGPUComputeUniformData(commandBuffer, 0, &uniforms, sizeof(UniformBuffer));
 
-        Uint32 groupsX = (numParticles + 7) / 8;
+        Uint32 groupsX = (numParticles + computeThreads - 1) / computeThreads;
         SDL_DispatchGPUCompute(computePass, groupsX, 1, 1);
         SDL_EndGPUComputePass(computePass);
 

@@ -4,9 +4,10 @@
 
 #include <vector>
 #include <random>
+#include <utility>
 
 constexpr int windowSize{ 1000 };
-constexpr int numParticles{ 30'000 };
+constexpr int numParticles{ 50'000 };
 constexpr int computeThreads{ 256 };
 
 std::mt19937 rng{ std::random_device{}() };
@@ -14,15 +15,11 @@ std::uniform_real_distribution<float> dist01{ 0.0f, 1.0f };
 
 using Color = std::array<float, 4>;
 
-constexpr auto colors{
-    std::to_array<Color>({
-        { 1.f, 0.f, 0.f, 1.f }, // padding issues so alpha
-        { 0.f, 1.f, 0.f, 1.f },
-        { 0.f, 0.f, 1.f, 1.f },
-    })
-};
-
-constexpr int numColors{ colors.size() };
+constexpr int numColors{ 5 };
+constexpr float circleRadius = 2.0f;
+constexpr float rMaxFactor = 10.0f;
+constexpr int gridDim{ windowSize / static_cast<int>(circleRadius * rMaxFactor) };
+constexpr int numCells{ gridDim * gridDim };
 
 struct Particle {
     float x, y; // vertex
@@ -35,23 +32,39 @@ struct UniformBuffer {
     float windowSize;
     unsigned int numParticles;
     unsigned int numColors;
+    float circleRadius;
+    float rMaxFactor;
+    unsigned int numCells;
 };
 
-Uint64 lastTime{ 0 };
 UniformBuffer uniforms{
     .windowSize = windowSize,
     .numParticles = numParticles,
-    .numColors = numColors
+    .numColors = numColors,
+    .circleRadius = circleRadius,
+    .rMaxFactor = rMaxFactor,
+    .numCells = numCells
 };
+
+Uint64 lastTime{ 0 };
+int frameCount{ 0 };
+float fpsTimer{ 0.0f };
 
 SDL_Window* window;
 SDL_GPUDevice* device;
 
 SDL_GPUBuffer* particleBuffer;
+SDL_GPUBuffer* sortedParticleBuffer;
 SDL_GPUBuffer* colorBuffer;
 SDL_GPUBuffer* attrMatBuffer;
+SDL_GPUBuffer* cellCountBuffer;
+SDL_GPUBuffer* cellStartBuffer;
+SDL_GPUBuffer* cellCursorBuffer;
 
 SDL_GPUGraphicsPipeline* graphicsPipeline;
+SDL_GPUComputePipeline* computeCountPipeline;
+SDL_GPUComputePipeline* computeScanResetPipeline;
+SDL_GPUComputePipeline* computeScatterPipeline;
 SDL_GPUComputePipeline* computeVelPipeline;
 SDL_GPUComputePipeline* computePosPipeline;
 
@@ -79,6 +92,15 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     for (int i{ 0 }; i < numColors * numColors; ++i) {
         attrMat[i] = dist01(rng) * 2 - 1.f;
     }
+
+    std::array<Color, numColors> colors;
+    for (int i{ 0 }; i < numColors; ++i) {
+        colors[i] = { dist01(rng), dist01(rng), dist01(rng), 1.0f };
+    }
+
+    std::vector<Uint32> cellCount(numCells, 0);
+    std::vector<Uint32> cellStart(numCells + 1, 0);
+    std::vector<Uint32> cellCursor(numCells, 0);
 
     // * shaders
     size_t shaderSize;
@@ -113,14 +135,65 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     SDL_GPUShader* fragmentShader{ SDL_CreateGPUShader(device, &fragmentShaderInfo) };
 
     // load compute shader
-    SDL_GPUComputePipelineCreateInfo computeVelInfo{
+    SDL_GPUComputePipelineCreateInfo computeCountInfo{
         .code_size = shaderSize,
         .code = static_cast<Uint8*>(shaderCode),
-        .entrypoint = "computeShaderVelocity",
+        .entrypoint = "computeCount",
         .format = SDL_GPU_SHADERFORMAT_MSL,
         .num_samplers = 0,
         .num_readonly_storage_textures = 0,
-        .num_readonly_storage_buffers = 1, // for attraction matrix
+        .num_readonly_storage_buffers = 1, // for particles
+        .num_readwrite_storage_textures = 0,
+        .num_readwrite_storage_buffers = 1, // for cellCount
+        .num_uniform_buffers = 1,
+        .threadcount_x = computeThreads,
+        .threadcount_y = 1,
+        .threadcount_z = 1
+    };
+    computeCountPipeline = SDL_CreateGPUComputePipeline(device, &computeCountInfo);
+
+    SDL_GPUComputePipelineCreateInfo computeScanResetInfo{
+        .code_size = shaderSize,
+        .code = static_cast<Uint8*>(shaderCode),
+        .entrypoint = "computeScanAndReset",
+        .format = SDL_GPU_SHADERFORMAT_MSL,
+        .num_samplers = 0,
+        .num_readonly_storage_textures = 0,
+        .num_readonly_storage_buffers = 0,
+        .num_readwrite_storage_textures = 0,
+        .num_readwrite_storage_buffers = 3, // cellCount, cellStart, cellCursor
+        .num_uniform_buffers = 1,
+        .threadcount_x = 1,
+        .threadcount_y = 1,
+        .threadcount_z = 1
+    };
+    computeScanResetPipeline = SDL_CreateGPUComputePipeline(device, &computeScanResetInfo);
+
+    SDL_GPUComputePipelineCreateInfo computeScatterInfo{
+        .code_size = shaderSize,
+        .code = static_cast<Uint8*>(shaderCode),
+        .entrypoint = "computeScatter",
+        .format = SDL_GPU_SHADERFORMAT_MSL,
+        .num_samplers = 0,
+        .num_readonly_storage_textures = 0,
+        .num_readonly_storage_buffers = 1, // for particles
+        .num_readwrite_storage_textures = 0,
+        .num_readwrite_storage_buffers = 2, // cellCursor, sortedParticles
+        .num_uniform_buffers = 1,
+        .threadcount_x = computeThreads,
+        .threadcount_y = 1,
+        .threadcount_z = 1
+    };
+    computeScatterPipeline = SDL_CreateGPUComputePipeline(device, &computeScatterInfo);
+
+    SDL_GPUComputePipelineCreateInfo computeVelInfo{
+        .code_size = shaderSize,
+        .code = static_cast<Uint8*>(shaderCode),
+        .entrypoint = "computeVelocity",
+        .format = SDL_GPU_SHADERFORMAT_MSL,
+        .num_samplers = 0,
+        .num_readonly_storage_textures = 0,
+        .num_readonly_storage_buffers = 2, // for attraction matrix and cellStart
         .num_readwrite_storage_textures = 0,
         .num_readwrite_storage_buffers = 1, // for particles
         .num_uniform_buffers = 1, // matches Uniforms
@@ -133,7 +206,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     SDL_GPUComputePipelineCreateInfo computePosInfo{
         .code_size = shaderSize,
         .code = static_cast<Uint8*>(shaderCode),
-        .entrypoint = "computeShaderPosition",
+        .entrypoint = "computePosition",
         .format = SDL_GPU_SHADERFORMAT_MSL,
         .num_samplers = 0,
         .num_readonly_storage_textures = 0,
@@ -158,6 +231,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
         .size = particleBufferSize
     };
     particleBuffer = SDL_CreateGPUBuffer(device, &bufferInfo);
+    sortedParticleBuffer = SDL_CreateGPUBuffer(device, &bufferInfo);
 
     // pass actual colors to vertex shader
     Uint32 colorBufferSize{ numColors * sizeof(Color) };
@@ -175,10 +249,32 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     };
     attrMatBuffer = SDL_CreateGPUBuffer(device, &attrMatBufferInfo);
 
+    // spatial grid buffers
+    Uint32 cellCountBufferSize{ static_cast<Uint32>(cellCount.size() * sizeof(Uint32)) };
+    SDL_GPUBufferCreateInfo cellCountBufferInfo{
+        .usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
+        .size = cellCountBufferSize
+    };
+    cellCountBuffer = SDL_CreateGPUBuffer(device, &cellCountBufferInfo);
+
+    Uint32 cellStartBufferSize{ static_cast<Uint32>(cellStart.size() * sizeof(Uint32)) };
+    SDL_GPUBufferCreateInfo cellStartBufferInfo{
+        .usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
+        .size = cellStartBufferSize
+    };
+    cellStartBuffer = SDL_CreateGPUBuffer(device, &cellStartBufferInfo);
+
+    Uint32 cellCursorBufferSize{ static_cast<Uint32>(cellCursor.size() * sizeof(Uint32)) };
+    SDL_GPUBufferCreateInfo cellCursorBufferInfo{
+        .usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
+        .size = cellCursorBufferSize
+    };
+    cellCursorBuffer = SDL_CreateGPUBuffer(device, &cellCursorBufferInfo);
+
     // transfer the data using transfer buffer
     SDL_GPUTransferBufferCreateInfo transferInfo{
         .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-        .size = particleBufferSize + colorBufferSize + attrMatBufferSize
+        .size = particleBufferSize + colorBufferSize + attrMatBufferSize + cellCountBufferSize
     };
     SDL_GPUTransferBuffer* transferBuffer{ SDL_CreateGPUTransferBuffer(device, &transferInfo) };
 
@@ -186,6 +282,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     SDL_memcpy(mapped, particles.data(), particleBufferSize);
     SDL_memcpy(mapped + particleBufferSize, colors.data(), colorBufferSize);
     SDL_memcpy(mapped + particleBufferSize + colorBufferSize, attrMat.data(), attrMatBufferSize);
+    SDL_memcpy(mapped + particleBufferSize + colorBufferSize + attrMatBufferSize, cellCount.data(), cellCountBufferSize);
     SDL_UnmapGPUTransferBuffer(device, transferBuffer);
 
     SDL_GPUCommandBuffer* cmd{ SDL_AcquireGPUCommandBuffer(device) };
@@ -204,6 +301,10 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     SDL_GPUTransferBufferLocation attrMatSrc{ .transfer_buffer = transferBuffer, .offset = particleBufferSize + colorBufferSize };
     SDL_GPUBufferRegion attrMatDst{ .buffer = attrMatBuffer, .offset = 0, .size = attrMatBufferSize };
     SDL_UploadToGPUBuffer(copyPass, &attrMatSrc, &attrMatDst, false);
+
+    SDL_GPUTransferBufferLocation cellCountSrc{ .transfer_buffer = transferBuffer, .offset = particleBufferSize + colorBufferSize + attrMatBufferSize };
+    SDL_GPUBufferRegion cellCountDst{ .buffer = cellCountBuffer, .offset = 0, .size = cellCountBufferSize };
+    SDL_UploadToGPUBuffer(copyPass, &cellCountSrc, &cellCountDst, false);
 
     SDL_EndGPUCopyPass(copyPass);
     SDL_SubmitGPUCommandBuffer(cmd);
@@ -260,9 +361,67 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
         uniforms.deltaTime = static_cast<float>(now - lastTime) * 1e-9f;
         lastTime = now;
 
+        // print FPS every 60 frames
+        ++frameCount;
+        fpsTimer += uniforms.deltaTime;
+        if (frameCount >= 60) {
+            float fps{ frameCount / fpsTimer };
+
+            char title[64];
+            SDL_snprintf(title, sizeof(title), "Particle Life | %.1f FPS", fps);
+            SDL_SetWindowTitle(window, title);
+
+            frameCount = 0;
+            fpsTimer = 0.0f;
+        }
+
+        Uint32 groupsX = (numParticles + computeThreads - 1) / computeThreads;
+
+        // * begin compute pass for count
+        SDL_GPUStorageBufferReadWriteBinding countBinding{
+            .buffer = cellCountBuffer,
+            .cycle = false
+        };
+        SDL_GPUComputePass* countPass{
+            SDL_BeginGPUComputePass(commandBuffer, nullptr, 0, &countBinding, 1)
+        };
+        SDL_BindGPUComputePipeline(countPass, computeCountPipeline);
+        SDL_BindGPUComputeStorageBuffers(countPass, 0, &particleBuffer, 1);
+        SDL_PushGPUComputeUniformData(commandBuffer, 0, &uniforms, sizeof(UniformBuffer));
+        SDL_DispatchGPUCompute(countPass, groupsX, 1, 1);
+        SDL_EndGPUComputePass(countPass);
+
+        // * begin compute pass for scan and reset
+        SDL_GPUStorageBufferReadWriteBinding scanBindings[]{
+            { .buffer = cellCountBuffer, .cycle = false },
+            { .buffer = cellStartBuffer, .cycle = false },
+            { .buffer = cellCursorBuffer, .cycle = false }
+        };
+        SDL_GPUComputePass* scanPass{
+            SDL_BeginGPUComputePass(commandBuffer, nullptr, 0, scanBindings, 3)
+        };
+        SDL_BindGPUComputePipeline(scanPass, computeScanResetPipeline);
+        SDL_PushGPUComputeUniformData(commandBuffer, 0, &uniforms, sizeof(UniformBuffer));
+        SDL_DispatchGPUCompute(scanPass, 1, 1, 1);
+        SDL_EndGPUComputePass(scanPass);
+
+        // * begin compute pass for scatter
+        SDL_GPUStorageBufferReadWriteBinding scatterBindings[]{
+            { .buffer = cellCursorBuffer, .cycle = false },
+            { .buffer = sortedParticleBuffer, .cycle = false }
+        };
+        SDL_GPUComputePass* scatterPass{
+            SDL_BeginGPUComputePass(commandBuffer, nullptr, 0, scatterBindings, 2)
+        };
+        SDL_BindGPUComputePipeline(scatterPass, computeScatterPipeline);
+        SDL_BindGPUComputeStorageBuffers(scatterPass, 0, &particleBuffer, 1);
+        SDL_PushGPUComputeUniformData(commandBuffer, 0, &uniforms, sizeof(UniformBuffer));
+        SDL_DispatchGPUCompute(scatterPass, groupsX, 1, 1);
+        SDL_EndGPUComputePass(scatterPass);
+
         // * begin compute pass for velocity
         SDL_GPUStorageBufferReadWriteBinding particleBinding{
-            .buffer = particleBuffer,
+            .buffer = sortedParticleBuffer,
             .cycle = false // persist velocities etc
         };
 
@@ -271,10 +430,10 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
         };
 
         SDL_BindGPUComputePipeline(computePass, computeVelPipeline);
-        SDL_BindGPUComputeStorageBuffers(computePass, 0, &attrMatBuffer, 1);
+        SDL_GPUBuffer* velReadOnlyBuffers[]{ attrMatBuffer, cellStartBuffer };
+        SDL_BindGPUComputeStorageBuffers(computePass, 0, velReadOnlyBuffers, 2);
         SDL_PushGPUComputeUniformData(commandBuffer, 0, &uniforms, sizeof(UniformBuffer));
 
-        Uint32 groupsX = (numParticles + computeThreads - 1) / computeThreads;
         SDL_DispatchGPUCompute(computePass, groupsX, 1, 1);
         SDL_EndGPUComputePass(computePass);
 
@@ -296,7 +455,7 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
         SDL_BindGPUGraphicsPipeline(renderPass, graphicsPipeline);
 
         // bind vertex storage buffer
-        SDL_GPUBuffer* buffers[]{ particleBuffer, colorBuffer };
+        SDL_GPUBuffer* buffers[]{ sortedParticleBuffer, colorBuffer };
         SDL_BindGPUVertexStorageBuffers(renderPass, 0, buffers, 2);
 
         // push uniform data
@@ -307,6 +466,8 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
 
         // end the render pass
         SDL_EndGPURenderPass(renderPass);
+
+        std::swap(particleBuffer, sortedParticleBuffer);
     }
 
     // submit command buffer
@@ -315,7 +476,7 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
 }
 
 SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
-    if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+    if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED || event->type == SDL_EVENT_QUIT)
         return SDL_APP_SUCCESS;
 
     return SDL_APP_CONTINUE;
@@ -323,9 +484,16 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
 
 void SDL_AppQuit(void* appstate, SDL_AppResult result) {
     SDL_ReleaseGPUBuffer(device, particleBuffer);
+    SDL_ReleaseGPUBuffer(device, sortedParticleBuffer);
     SDL_ReleaseGPUBuffer(device, colorBuffer);
     SDL_ReleaseGPUBuffer(device, attrMatBuffer);
+    SDL_ReleaseGPUBuffer(device, cellCountBuffer);
+    SDL_ReleaseGPUBuffer(device, cellStartBuffer);
+    SDL_ReleaseGPUBuffer(device, cellCursorBuffer);
 
+    SDL_ReleaseGPUComputePipeline(device, computeCountPipeline);
+    SDL_ReleaseGPUComputePipeline(device, computeScanResetPipeline);
+    SDL_ReleaseGPUComputePipeline(device, computeScatterPipeline);
     SDL_ReleaseGPUComputePipeline(device, computeVelPipeline);
     SDL_ReleaseGPUComputePipeline(device, computePosPipeline);
 

@@ -68,6 +68,91 @@ SDL_GPUComputePipeline* computeScatterPipeline;
 SDL_GPUComputePipeline* computeVelPipeline;
 SDL_GPUComputePipeline* computePosPipeline;
 
+SDL_GPUComputePipeline* createComputePipeline(
+    const void* shaderCode,
+    size_t shaderSize,
+    const char* entrypoint,
+    Uint32 numReadOnly,
+    Uint32 numReadWrite,
+    Uint32 threadCountX = computeThreads
+) {
+    SDL_GPUComputePipelineCreateInfo info{
+        .code_size = shaderSize,
+        .code = static_cast<const Uint8*>(shaderCode),
+        .entrypoint = entrypoint,
+        .format = SDL_GPU_SHADERFORMAT_MSL,
+        .num_readonly_storage_buffers = numReadOnly,
+        .num_readwrite_storage_buffers = numReadWrite,
+        .num_uniform_buffers = 1,
+        .threadcount_x = threadCountX,
+        .threadcount_y = 1,
+        .threadcount_z = 1
+    };
+    return SDL_CreateGPUComputePipeline(device, &info);
+}
+
+SDL_GPUBuffer* createBuffer(SDL_GPUBufferUsageFlags usage, Uint32 size) {
+    SDL_GPUBufferCreateInfo info{ .usage = usage, .size = size };
+    return SDL_CreateGPUBuffer(device, &info);
+}
+
+struct UploadItem {
+    SDL_GPUBuffer* buffer;
+    const void* data;
+    Uint32 size;
+};
+
+void uploadBuffers(std::initializer_list<UploadItem> items) {
+    Uint32 totalSize{ 0 };
+    for (auto& [buf, data, size] : items)
+        totalSize += size;
+
+    SDL_GPUTransferBufferCreateInfo info{ .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = totalSize };
+    SDL_GPUTransferBuffer* transfer{ SDL_CreateGPUTransferBuffer(device, &info) };
+    Uint8* mapped{ static_cast<Uint8*>(SDL_MapGPUTransferBuffer(device, transfer, false)) };
+
+    SDL_GPUCommandBuffer* cmd{ SDL_AcquireGPUCommandBuffer(device) };
+    SDL_GPUCopyPass* copyPass{ SDL_BeginGPUCopyPass(cmd) };
+
+    Uint32 offset{ 0 };
+    for (auto& [buffer, data, size] : items) {
+        SDL_memcpy(mapped + offset, data, size);
+        SDL_GPUTransferBufferLocation src{ .transfer_buffer = transfer, .offset = offset };
+        SDL_GPUBufferRegion dst{ .buffer = buffer, .offset = 0, .size = size };
+        SDL_UploadToGPUBuffer(copyPass, &src, &dst, false);
+        offset += size;
+    }
+
+    SDL_UnmapGPUTransferBuffer(device, transfer);
+    SDL_EndGPUCopyPass(copyPass);
+    SDL_SubmitGPUCommandBuffer(cmd);
+    SDL_ReleaseGPUTransferBuffer(device, transfer);
+}
+
+void dispatchComputePass(
+    SDL_GPUCommandBuffer* cmd,
+    SDL_GPUComputePipeline* pipeline,
+    std::initializer_list<SDL_GPUBuffer*> readOnlyBuffers,
+    std::initializer_list<SDL_GPUBuffer*> readWriteBuffers,
+    Uint32 groupsX
+) {
+    std::vector<SDL_GPUStorageBufferReadWriteBinding> rwBindings;
+    for (SDL_GPUBuffer* buf : readWriteBuffers) {
+        rwBindings.push_back({ .buffer = buf, .cycle = false });
+    }
+
+    SDL_GPUComputePass* pass{
+        SDL_BeginGPUComputePass(cmd, nullptr, 0, rwBindings.data(), static_cast<Uint32>(rwBindings.size()))
+    };
+    SDL_BindGPUComputePipeline(pass, pipeline);
+
+    if (readOnlyBuffers.size() > 0)
+        SDL_BindGPUComputeStorageBuffers(pass, 0, readOnlyBuffers.begin(), static_cast<Uint32>(readOnlyBuffers.size()));
+
+    SDL_PushGPUComputeUniformData(cmd, 0, &uniforms, sizeof(UniformBuffer));
+    SDL_DispatchGPUCompute(pass, groupsX, 1, 1);
+    SDL_EndGPUComputePass(pass);
+}
 
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     window = SDL_CreateWindow("Particle Life", windowSize, windowSize, SDL_WINDOW_RESIZABLE);
@@ -135,180 +220,34 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     SDL_GPUShader* fragmentShader{ SDL_CreateGPUShader(device, &fragmentShaderInfo) };
 
     // load compute shader
-    SDL_GPUComputePipelineCreateInfo computeCountInfo{
-        .code_size = shaderSize,
-        .code = static_cast<Uint8*>(shaderCode),
-        .entrypoint = "computeCount",
-        .format = SDL_GPU_SHADERFORMAT_MSL,
-        .num_samplers = 0,
-        .num_readonly_storage_textures = 0,
-        .num_readonly_storage_buffers = 1, // for particles
-        .num_readwrite_storage_textures = 0,
-        .num_readwrite_storage_buffers = 1, // for cellCount
-        .num_uniform_buffers = 1,
-        .threadcount_x = computeThreads,
-        .threadcount_y = 1,
-        .threadcount_z = 1
-    };
-    computeCountPipeline = SDL_CreateGPUComputePipeline(device, &computeCountInfo);
-
-    SDL_GPUComputePipelineCreateInfo computeScanResetInfo{
-        .code_size = shaderSize,
-        .code = static_cast<Uint8*>(shaderCode),
-        .entrypoint = "computeScanAndReset",
-        .format = SDL_GPU_SHADERFORMAT_MSL,
-        .num_samplers = 0,
-        .num_readonly_storage_textures = 0,
-        .num_readonly_storage_buffers = 0,
-        .num_readwrite_storage_textures = 0,
-        .num_readwrite_storage_buffers = 3, // cellCount, cellStart, cellCursor
-        .num_uniform_buffers = 1,
-        .threadcount_x = 1,
-        .threadcount_y = 1,
-        .threadcount_z = 1
-    };
-    computeScanResetPipeline = SDL_CreateGPUComputePipeline(device, &computeScanResetInfo);
-
-    SDL_GPUComputePipelineCreateInfo computeScatterInfo{
-        .code_size = shaderSize,
-        .code = static_cast<Uint8*>(shaderCode),
-        .entrypoint = "computeScatter",
-        .format = SDL_GPU_SHADERFORMAT_MSL,
-        .num_samplers = 0,
-        .num_readonly_storage_textures = 0,
-        .num_readonly_storage_buffers = 1, // for particles
-        .num_readwrite_storage_textures = 0,
-        .num_readwrite_storage_buffers = 2, // cellCursor, sortedParticles
-        .num_uniform_buffers = 1,
-        .threadcount_x = computeThreads,
-        .threadcount_y = 1,
-        .threadcount_z = 1
-    };
-    computeScatterPipeline = SDL_CreateGPUComputePipeline(device, &computeScatterInfo);
-
-    SDL_GPUComputePipelineCreateInfo computeVelInfo{
-        .code_size = shaderSize,
-        .code = static_cast<Uint8*>(shaderCode),
-        .entrypoint = "computeVelocity",
-        .format = SDL_GPU_SHADERFORMAT_MSL,
-        .num_samplers = 0,
-        .num_readonly_storage_textures = 0,
-        .num_readonly_storage_buffers = 2, // for attraction matrix and cellStart
-        .num_readwrite_storage_textures = 0,
-        .num_readwrite_storage_buffers = 1, // for particles
-        .num_uniform_buffers = 1, // matches Uniforms
-        .threadcount_x = computeThreads,
-        .threadcount_y = 1,
-        .threadcount_z = 1
-    };
-    computeVelPipeline = SDL_CreateGPUComputePipeline(device, &computeVelInfo);
-
-    SDL_GPUComputePipelineCreateInfo computePosInfo{
-        .code_size = shaderSize,
-        .code = static_cast<Uint8*>(shaderCode),
-        .entrypoint = "computePosition",
-        .format = SDL_GPU_SHADERFORMAT_MSL,
-        .num_samplers = 0,
-        .num_readonly_storage_textures = 0,
-        .num_readonly_storage_buffers = 0, // for attraction matrix
-        .num_readwrite_storage_textures = 0,
-        .num_readwrite_storage_buffers = 1, // for particles
-        .num_uniform_buffers = 1, // matches Uniforms
-        .threadcount_x = computeThreads,
-        .threadcount_y = 1,
-        .threadcount_z = 1
-    };
-    computePosPipeline = SDL_CreateGPUComputePipeline(device, &computePosInfo);
+    computeCountPipeline = createComputePipeline(shaderCode, shaderSize, "computeCount", 1, 1);
+    computeScanResetPipeline = createComputePipeline(shaderCode, shaderSize, "computeScanAndReset", 0, 3, 1);
+    computeScatterPipeline = createComputePipeline(shaderCode, shaderSize, "computeScatter", 1, 2);
+    computeVelPipeline = createComputePipeline(shaderCode, shaderSize, "computeVelocity", 2, 1);
+    computePosPipeline = createComputePipeline(shaderCode, shaderSize, "computePosition", 0, 1);
 
     // done with the code
     SDL_free(shaderCode);
 
     // * storing particles in storage buffer
-    // read write buffer in compute shader and read-only in vertex shader
-    Uint32 particleBufferSize{ numParticles * sizeof(Particle) };
-    SDL_GPUBufferCreateInfo bufferInfo{
-        .usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-        .size = particleBufferSize
-    };
-    particleBuffer = SDL_CreateGPUBuffer(device, &bufferInfo);
-    sortedParticleBuffer = SDL_CreateGPUBuffer(device, &bufferInfo);
+    constexpr auto rwCompute = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
+    constexpr auto rwParticle = rwCompute | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
 
-    // pass actual colors to vertex shader
-    Uint32 colorBufferSize{ numColors * sizeof(Color) };
-    SDL_GPUBufferCreateInfo colorBufferInfo{
-        .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-        .size = colorBufferSize
-    };
-    colorBuffer = SDL_CreateGPUBuffer(device, &colorBufferInfo);
-
-    // pass attraction matrix to compute shader as readonly
-    Uint32 attrMatBufferSize{ numColors * numColors * sizeof(float) };
-    SDL_GPUBufferCreateInfo attrMatBufferInfo{
-        .usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
-        .size = attrMatBufferSize
-    };
-    attrMatBuffer = SDL_CreateGPUBuffer(device, &attrMatBufferInfo);
-
-    // spatial grid buffers
-    Uint32 cellCountBufferSize{ static_cast<Uint32>(cellCount.size() * sizeof(Uint32)) };
-    SDL_GPUBufferCreateInfo cellCountBufferInfo{
-        .usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
-        .size = cellCountBufferSize
-    };
-    cellCountBuffer = SDL_CreateGPUBuffer(device, &cellCountBufferInfo);
-
-    Uint32 cellStartBufferSize{ static_cast<Uint32>(cellStart.size() * sizeof(Uint32)) };
-    SDL_GPUBufferCreateInfo cellStartBufferInfo{
-        .usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
-        .size = cellStartBufferSize
-    };
-    cellStartBuffer = SDL_CreateGPUBuffer(device, &cellStartBufferInfo);
-
-    Uint32 cellCursorBufferSize{ static_cast<Uint32>(cellCursor.size() * sizeof(Uint32)) };
-    SDL_GPUBufferCreateInfo cellCursorBufferInfo{
-        .usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
-        .size = cellCursorBufferSize
-    };
-    cellCursorBuffer = SDL_CreateGPUBuffer(device, &cellCursorBufferInfo);
+    particleBuffer = createBuffer(rwParticle, numParticles * sizeof(Particle));
+    sortedParticleBuffer = createBuffer(rwParticle, numParticles * sizeof(Particle));
+    colorBuffer = createBuffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, numColors * sizeof(Color));
+    attrMatBuffer = createBuffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, numColors * numColors * sizeof(float));
+    cellCountBuffer = createBuffer(rwCompute, numCells * sizeof(Uint32));
+    cellStartBuffer = createBuffer(rwCompute, (numCells + 1) * sizeof(Uint32));
+    cellCursorBuffer = createBuffer(rwCompute, numCells * sizeof(Uint32));
 
     // transfer the data using transfer buffer
-    SDL_GPUTransferBufferCreateInfo transferInfo{
-        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-        .size = particleBufferSize + colorBufferSize + attrMatBufferSize + cellCountBufferSize
-    };
-    SDL_GPUTransferBuffer* transferBuffer{ SDL_CreateGPUTransferBuffer(device, &transferInfo) };
-
-    Uint8* mapped{ static_cast<Uint8*>(SDL_MapGPUTransferBuffer(device, transferBuffer, false)) };
-    SDL_memcpy(mapped, particles.data(), particleBufferSize);
-    SDL_memcpy(mapped + particleBufferSize, colors.data(), colorBufferSize);
-    SDL_memcpy(mapped + particleBufferSize + colorBufferSize, attrMat.data(), attrMatBufferSize);
-    SDL_memcpy(mapped + particleBufferSize + colorBufferSize + attrMatBufferSize, cellCount.data(), cellCountBufferSize);
-    SDL_UnmapGPUTransferBuffer(device, transferBuffer);
-
-    SDL_GPUCommandBuffer* cmd{ SDL_AcquireGPUCommandBuffer(device) };
-    SDL_GPUCopyPass* copyPass{ SDL_BeginGPUCopyPass(cmd) };
-
-    // particles starts at offset 0 in transfer buffer
-    SDL_GPUTransferBufferLocation particleSrc{ .transfer_buffer = transferBuffer, .offset = 0 };
-    SDL_GPUBufferRegion particleDst{ .buffer = particleBuffer, .offset = 0, .size = particleBufferSize };
-    SDL_UploadToGPUBuffer(copyPass, &particleSrc, &particleDst, false);
-
-    // colors starts right after particles in transfer buffer
-    SDL_GPUTransferBufferLocation colorSrc{ .transfer_buffer = transferBuffer, .offset = particleBufferSize };
-    SDL_GPUBufferRegion colorDst{ .buffer = colorBuffer, .offset = 0, .size = colorBufferSize };
-    SDL_UploadToGPUBuffer(copyPass, &colorSrc, &colorDst, false);
-
-    SDL_GPUTransferBufferLocation attrMatSrc{ .transfer_buffer = transferBuffer, .offset = particleBufferSize + colorBufferSize };
-    SDL_GPUBufferRegion attrMatDst{ .buffer = attrMatBuffer, .offset = 0, .size = attrMatBufferSize };
-    SDL_UploadToGPUBuffer(copyPass, &attrMatSrc, &attrMatDst, false);
-
-    SDL_GPUTransferBufferLocation cellCountSrc{ .transfer_buffer = transferBuffer, .offset = particleBufferSize + colorBufferSize + attrMatBufferSize };
-    SDL_GPUBufferRegion cellCountDst{ .buffer = cellCountBuffer, .offset = 0, .size = cellCountBufferSize };
-    SDL_UploadToGPUBuffer(copyPass, &cellCountSrc, &cellCountDst, false);
-
-    SDL_EndGPUCopyPass(copyPass);
-    SDL_SubmitGPUCommandBuffer(cmd);
-    SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+    uploadBuffers({
+        { particleBuffer,  particles.data(), static_cast<Uint32>(numParticles * sizeof(Particle)) },
+        { colorBuffer,     colors.data(),    static_cast<Uint32>(numColors * sizeof(Color)) },
+        { attrMatBuffer,   attrMat.data(),   static_cast<Uint32>(numColors * numColors * sizeof(float)) },
+        { cellCountBuffer, cellCount.data(), static_cast<Uint32>(numCells * sizeof(Uint32)) }
+        });
 
     // * initialise graphics pipeline
     // describe the color target
@@ -375,78 +314,14 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
             fpsTimer = 0.0f;
         }
 
-        Uint32 groupsX = (numParticles + computeThreads - 1) / computeThreads;
-
         // * begin compute pass for count
-        SDL_GPUStorageBufferReadWriteBinding countBinding{
-            .buffer = cellCountBuffer,
-            .cycle = false
-        };
-        SDL_GPUComputePass* countPass{
-            SDL_BeginGPUComputePass(commandBuffer, nullptr, 0, &countBinding, 1)
-        };
-        SDL_BindGPUComputePipeline(countPass, computeCountPipeline);
-        SDL_BindGPUComputeStorageBuffers(countPass, 0, &particleBuffer, 1);
-        SDL_PushGPUComputeUniformData(commandBuffer, 0, &uniforms, sizeof(UniformBuffer));
-        SDL_DispatchGPUCompute(countPass, groupsX, 1, 1);
-        SDL_EndGPUComputePass(countPass);
+        Uint32 groupsX{ (numParticles + computeThreads - 1) / computeThreads };
 
-        // * begin compute pass for scan and reset
-        SDL_GPUStorageBufferReadWriteBinding scanBindings[]{
-            { .buffer = cellCountBuffer, .cycle = false },
-            { .buffer = cellStartBuffer, .cycle = false },
-            { .buffer = cellCursorBuffer, .cycle = false }
-        };
-        SDL_GPUComputePass* scanPass{
-            SDL_BeginGPUComputePass(commandBuffer, nullptr, 0, scanBindings, 3)
-        };
-        SDL_BindGPUComputePipeline(scanPass, computeScanResetPipeline);
-        SDL_PushGPUComputeUniformData(commandBuffer, 0, &uniforms, sizeof(UniformBuffer));
-        SDL_DispatchGPUCompute(scanPass, 1, 1, 1);
-        SDL_EndGPUComputePass(scanPass);
-
-        // * begin compute pass for scatter
-        SDL_GPUStorageBufferReadWriteBinding scatterBindings[]{
-            { .buffer = cellCursorBuffer, .cycle = false },
-            { .buffer = sortedParticleBuffer, .cycle = false }
-        };
-        SDL_GPUComputePass* scatterPass{
-            SDL_BeginGPUComputePass(commandBuffer, nullptr, 0, scatterBindings, 2)
-        };
-        SDL_BindGPUComputePipeline(scatterPass, computeScatterPipeline);
-        SDL_BindGPUComputeStorageBuffers(scatterPass, 0, &particleBuffer, 1);
-        SDL_PushGPUComputeUniformData(commandBuffer, 0, &uniforms, sizeof(UniformBuffer));
-        SDL_DispatchGPUCompute(scatterPass, groupsX, 1, 1);
-        SDL_EndGPUComputePass(scatterPass);
-
-        // * begin compute pass for velocity
-        SDL_GPUStorageBufferReadWriteBinding particleBinding{
-            .buffer = sortedParticleBuffer,
-            .cycle = false // persist velocities etc
-        };
-
-        SDL_GPUComputePass* computePass{
-            SDL_BeginGPUComputePass(commandBuffer, nullptr, 0, &particleBinding, 1)
-        };
-
-        SDL_BindGPUComputePipeline(computePass, computeVelPipeline);
-        SDL_GPUBuffer* velReadOnlyBuffers[]{ attrMatBuffer, cellStartBuffer };
-        SDL_BindGPUComputeStorageBuffers(computePass, 0, velReadOnlyBuffers, 2);
-        SDL_PushGPUComputeUniformData(commandBuffer, 0, &uniforms, sizeof(UniformBuffer));
-
-        SDL_DispatchGPUCompute(computePass, groupsX, 1, 1);
-        SDL_EndGPUComputePass(computePass);
-
-        // * begin compute pass for position
-        SDL_GPUComputePass* computePass2{
-            SDL_BeginGPUComputePass(commandBuffer, nullptr, 0, &particleBinding, 1)
-        };
-
-        SDL_BindGPUComputePipeline(computePass2, computePosPipeline);
-        SDL_PushGPUComputeUniformData(commandBuffer, 0, &uniforms, sizeof(UniformBuffer));
-
-        SDL_DispatchGPUCompute(computePass2, groupsX, 1, 1);
-        SDL_EndGPUComputePass(computePass2);
+        dispatchComputePass(commandBuffer, computeCountPipeline, { particleBuffer }, { cellCountBuffer }, 1 * groupsX);
+        dispatchComputePass(commandBuffer, computeScanResetPipeline, {}, { cellCountBuffer, cellStartBuffer, cellCursorBuffer }, 1);
+        dispatchComputePass(commandBuffer, computeScatterPipeline, { particleBuffer }, { cellCursorBuffer, sortedParticleBuffer }, groupsX);
+        dispatchComputePass(commandBuffer, computeVelPipeline, { attrMatBuffer, cellStartBuffer }, { sortedParticleBuffer }, groupsX);
+        dispatchComputePass(commandBuffer, computePosPipeline, {}, { sortedParticleBuffer }, groupsX);
 
         // * begin render pass 
         SDL_GPURenderPass* renderPass{ SDL_BeginGPURenderPass(commandBuffer, &colorTargetInfo, 1, nullptr) };

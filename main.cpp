@@ -1,25 +1,29 @@
 #define SDL_MAIN_USE_CALLBACKS
 #include <SDL3/SDL_main.h>
 #include <SDL3/SDL.h>
+#include <SDL3_ttf/SDL_ttf.h>
 
 #include <vector>
 #include <random>
 #include <utility>
+#include <string>
+#include <array>
+#include <algorithm>
 
 constexpr int windowSize{ 1000 };
-constexpr int numParticles{ 50'000 };
+constexpr int numParticles{ 100'000 };
 constexpr int computeThreads{ 256 };
+constexpr int numColors{ 5 };
+constexpr float circleRadius = 2.0f;
+constexpr float rMaxFactor = 10.0f;
+constexpr int gridDim{ static_cast<int>(windowSize / (circleRadius * rMaxFactor)) };
+constexpr int numCells{ gridDim * gridDim };
+constexpr int numSubsteps{ 1 };
 
 std::mt19937 rng{ std::random_device{}() };
 std::uniform_real_distribution<float> dist01{ 0.0f, 1.0f };
 
 using Color = std::array<float, 4>;
-
-constexpr int numColors{ 5 };
-constexpr float circleRadius = 2.0f;
-constexpr float rMaxFactor = 10.0f;
-constexpr int gridDim{ windowSize / static_cast<int>(circleRadius * rMaxFactor) };
-constexpr int numCells{ gridDim * gridDim };
 
 struct Particle {
     float x, y; // vertex
@@ -49,6 +53,7 @@ UniformBuffer uniforms{
 Uint64 lastTime{ 0 };
 int frameCount{ 0 };
 float fpsTimer{ 0.0f };
+int startCounter{ 1 };
 
 SDL_Window* window;
 SDL_GPUDevice* device;
@@ -154,12 +159,7 @@ void dispatchComputePass(
     SDL_EndGPUComputePass(pass);
 }
 
-SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
-    window = SDL_CreateWindow("Particle Life", windowSize, windowSize, SDL_WINDOW_RESIZABLE);
-    device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, false, "metal");
-    SDL_ClaimWindowForGPUDevice(device, window);
-
-    // * initialising particles
+std::vector<Particle> getRandomParticles() {
     std::vector<Particle> particles;
     for (int i{ 0 }; i < numParticles; ++i) {
         particles.emplace_back(
@@ -172,7 +172,91 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
             static_cast<size_t>(dist01(rng) * numColors)
         );
     }
+    return std::move(particles);
+}
 
+std::vector<Particle> getTextParticles(const std::string& text, TTF_Font* font) {
+    std::vector<Particle> particles;
+    if (text.empty() || !font) return particles;
+
+    // render text on another surface
+    TTF_SetFontWrapAlignment(font, TTF_HORIZONTAL_ALIGN_CENTER);
+    TTF_SetFontStyle(font, TTF_STYLE_BOLD);
+    SDL_Surface* surf = TTF_RenderText_Blended_Wrapped(
+        font,
+        text.c_str(),
+        text.size(),
+        { 255, 255, 255, 255 },
+        0 // 0 = wrap only on explicit '\n'
+    );
+
+    SDL_LockSurface(surf);
+    const auto* pixels = static_cast<const Uint8*>(surf->pixels);
+    const int w = surf->w;
+    const int h = surf->h;
+
+    std::vector<std::pair<float, float>> targets;
+    for (int y = 0; y < h; ++y) {
+        const Uint8* row = pixels + y * surf->pitch;
+        for (int x = 0; x < w; ++x) {
+            Uint8 alpha = row[x * 4 + 3];
+            if (alpha > 128) // pixel belongs to a letter
+                targets.emplace_back(x, y);
+        }
+    }
+
+    SDL_UnlockSurface(surf);
+    SDL_DestroySurface(surf);
+
+    // scale & center the sampled text to fit 80% of windowSize
+    float scale = std::min(
+        (windowSize * 0.8f) / static_cast<float>(w),
+        (windowSize * 0.8f) / static_cast<float>(h)
+    );
+    float drawW = w * scale;
+    float drawH = h * scale;
+    float offsetX = (windowSize - drawW) * 0.5f;
+    float offsetY = (windowSize - drawH) * 0.5f;
+
+    // spawn numParticles across the text pixels
+    for (int i{ 0 }; i < numParticles; ++i) {
+        size_t tIdx = static_cast<size_t>(dist01(rng) * targets.size());
+        auto [px, py] = targets[tIdx];
+
+        particles.emplace_back(
+            offsetX + px * scale,
+            offsetY + (h - 1 - py) * scale,
+            0.f,
+            0.f,
+            static_cast<size_t>(dist01(rng) * numColors)
+        );
+    }
+
+    return particles;
+}
+
+SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
+    window = SDL_CreateWindow("Particle Life", windowSize, windowSize, SDL_WINDOW_RESIZABLE);
+    device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, false, "metal");
+    SDL_ClaimWindowForGPUDevice(device, window);
+
+    if (!TTF_Init()) {
+        SDL_Log("TTF_Init failed: %s", SDL_GetError());
+        return SDL_APP_FAILURE;
+    }
+
+    TTF_Font* font = TTF_OpenFont("/System/Library/Fonts/Helvetica.ttc", 72.0f);
+    if (!font) {
+        SDL_Log("TTF_OpenFont failed: %s", SDL_GetError());
+        return SDL_APP_FAILURE;
+    }
+
+    // * initialising particles
+    // std::vector<Particle> particles = getRandomParticles();
+    std::vector<Particle> particles = getTextParticles("Hello\nWorld", font);
+    TTF_CloseFont(font);
+
+    // * initialising colors
     std::array<float, numColors* numColors> attrMat;
     for (int i{ 0 }; i < numColors * numColors; ++i) {
         attrMat[i] = dist01(rng) * 2 - 1.f;
@@ -317,11 +401,19 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
         // * begin compute pass for count
         Uint32 groupsX{ (numParticles + computeThreads - 1) / computeThreads };
 
-        dispatchComputePass(commandBuffer, computeCountPipeline, { particleBuffer }, { cellCountBuffer }, 1 * groupsX);
-        dispatchComputePass(commandBuffer, computeScanResetPipeline, {}, { cellCountBuffer, cellStartBuffer, cellCursorBuffer }, 1);
-        dispatchComputePass(commandBuffer, computeScatterPipeline, { particleBuffer }, { cellCursorBuffer, sortedParticleBuffer }, groupsX);
-        dispatchComputePass(commandBuffer, computeVelPipeline, { attrMatBuffer, cellStartBuffer }, { sortedParticleBuffer }, groupsX);
-        dispatchComputePass(commandBuffer, computePosPipeline, {}, { sortedParticleBuffer }, groupsX);
+        if (startCounter != 0) {
+            for (int s{ 0 }; s < numSubsteps; s++) {
+                dispatchComputePass(commandBuffer, computeCountPipeline, { particleBuffer }, { cellCountBuffer }, 1 * groupsX);
+                dispatchComputePass(commandBuffer, computeScanResetPipeline, {}, { cellCountBuffer, cellStartBuffer, cellCursorBuffer }, 1);
+                dispatchComputePass(commandBuffer, computeScatterPipeline, { particleBuffer }, { cellCursorBuffer, sortedParticleBuffer }, groupsX);
+                dispatchComputePass(commandBuffer, computeVelPipeline, { attrMatBuffer, cellStartBuffer }, { sortedParticleBuffer }, groupsX);
+                dispatchComputePass(commandBuffer, computePosPipeline, {}, { sortedParticleBuffer }, groupsX);
+                std::swap(particleBuffer, sortedParticleBuffer);
+            }
+
+            startCounter--;
+            if (startCounter == -1000) startCounter = -1;
+        }
 
         // * begin render pass 
         SDL_GPURenderPass* renderPass{ SDL_BeginGPURenderPass(commandBuffer, &colorTargetInfo, 1, nullptr) };
@@ -341,8 +433,6 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
 
         // end the render pass
         SDL_EndGPURenderPass(renderPass);
-
-        std::swap(particleBuffer, sortedParticleBuffer);
     }
 
     // submit command buffer
@@ -353,6 +443,13 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
 SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
     if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED || event->type == SDL_EVENT_QUIT)
         return SDL_APP_SUCCESS;
+
+    if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat) {
+        if (event->key.key == SDLK_SPACE) {
+            if (startCounter == 0) startCounter--;
+            else startCounter = 1;
+        }
+    }
 
     return SDL_APP_CONTINUE;
 }
@@ -377,4 +474,6 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result) {
 
     SDL_DestroyWindow(window);
     SDL_DestroyGPUDevice(device);
+
+    TTF_Quit();
 }

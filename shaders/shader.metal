@@ -32,7 +32,7 @@ constant float2 quadOffsets[6] = {
     float2( 1.0f,  1.0f)
 };
 
-constant float frictionHalfLife = 0.10f;
+constant float frictionHalfLife = 0.04f;
 constant float baseRadiusDivider = 10.0f;
 constant float closeThreshFactor = 5.0f;
 
